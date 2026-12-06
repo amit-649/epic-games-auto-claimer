@@ -753,3 +753,26 @@ async def test_playwright_accepts_normalized_cookie_editor_export():
         finally:
             await browser.close()
 
+
+def test_decode_secret_bytes_and_bot_challenge_detection(tmp_path, monkeypatch):
+    import base64
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(bot, "CREDENTIALS_FILE", str(tmp_path / "missing.json"))
+    monkeypatch.setattr(bot, "CSV_FILE", str(tmp_path / "claimed.csv"))
+
+    # Invalid base64 must NOT leave behind an empty 0-byte epic_session.json
+    monkeypatch.setenv("EPIC_SESSION_BASE64", "not-valid-base64-!!!")
+    bot.init_sheets()
+    assert not (tmp_path / "epic_session.json").exists()
+
+    # Valid base64 with BOM/whitespace restores cleanly
+    payload = b'{"cookies":[{"name":"a","value":"1","domain":".epicgames.com"}]}'
+    monkeypatch.setenv("EPIC_SESSION_BASE64", "\ufeff " + base64.b64encode(payload).decode("ascii") + "\n")
+    bot.init_sheets()
+    assert (tmp_path / "epic_session.json").read_bytes() == payload
+
+    assert bot.is_bot_challenge_page("Just a moment...", "https://store.epicgames.com/en-US/free-games")
+    assert bot.is_bot_challenge_page("Attention Required! | Cloudflare")
+    assert not bot.is_bot_challenge_page("Free Games Every Week - Epic Games Store", "https://store.epicgames.com/en-US/free-games")
+

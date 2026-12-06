@@ -196,6 +196,26 @@ def load_session_cookies(path: str = "epic_session.json") -> list[dict]:
     return normalize_cookies(data)
 
 
+def _decode_secret_bytes(raw_value: str) -> bytes:
+    """Decodes base64 (or raw JSON) secret text cleanly before writing any file."""
+    cleaned = raw_value.strip().lstrip("\ufeff").strip()
+    if cleaned.startswith(("{", "[")):
+        return cleaned.encode("utf-8")
+    compact = re.sub(r"\s+", "", cleaned)
+    return base64.b64decode(compact, validate=True)
+
+
+def is_bot_challenge_page(title: str | None, url: str | None = None) -> bool:
+    """Detects Cloudflare / anti-bot interstitial pages."""
+    t = (title or "").strip().lower()
+    u = (url or "").strip().lower()
+    return (
+        "just a moment" in t
+        or "attention required" in t
+        or "/cdn-cgi/challenge" in u
+    )
+
+
 # --- CONFIGURATION ---
 USER_DATA_DIR = os.getenv("BROWSER_DATA_DIR", "./epic_browser_data")
 CREDENTIALS_FILE = os.getenv("GOOGLE_CREDENTIALS_FILE", "credentials.json")
@@ -386,8 +406,9 @@ def init_sheets():
         creds_json = os.getenv("GOOGLE_CREDENTIALS_JSON")
         if creds_base64:
             try:
+                decoded_creds = _decode_secret_bytes(creds_base64)
                 with open(CREDENTIALS_FILE, "wb") as f:
-                    f.write(base64.b64decode(creds_base64))
+                    f.write(decoded_creds)
                 logger.info(
                     f"🔑 Restored {CREDENTIALS_FILE} from GOOGLE_CREDENTIALS_BASE64 secret."
                 )
@@ -404,10 +425,13 @@ def init_sheets():
                 logger.warning(f"Failed writing GOOGLE_CREDENTIALS_JSON: {e}")
 
     session_base64 = os.getenv("EPIC_SESSION_BASE64")
-    if session_base64 and not os.path.exists("epic_session.json"):
+    if session_base64 and (
+        not os.path.exists("epic_session.json") or os.path.getsize("epic_session.json") == 0
+    ):
         try:
+            decoded_session = _decode_secret_bytes(session_base64)
             with open("epic_session.json", "wb") as f:
-                f.write(base64.b64decode(session_base64))
+                f.write(decoded_session)
             logger.info("🔑 Restored epic_session.json from EPIC_SESSION_BASE64 secret.")
         except Exception as e:
             logger.warning(f"Failed decoding EPIC_SESSION_BASE64: {e}")
@@ -1178,7 +1202,7 @@ async def _discover_free_now_games(page) -> list[dict[str, str]]:
     return detected_games
 
 
-async def main_job():
+async def main_job() -> bool:
     # RELOAD CONFIG TO CATCH GUI OR ENV CHANGES
     reload_config()
 
@@ -1186,6 +1210,7 @@ async def main_job():
     logger.info(f"📁 Browser Data Dir: {USER_DATA_DIR}")
     init_sheets()
 
+    run_ok = False
     context = None
     async with async_playwright() as p:
         try:
@@ -1267,6 +1292,23 @@ async def main_job():
                 "https://store.epicgames.com/en-US/free-games",
                 wait_until="domcontentloaded",
             )
+            page_title = await page.title()
+            if is_bot_challenge_page(page_title, page.url):
+                logger.critical(
+                    f"⛔ Blocked by anti-bot verification ('{page_title}') on {page.url}."
+                )
+                try:
+                    await page.screenshot(path="debug_challenge_blocked.png")
+                except Exception:
+                    pass
+                await send_discord_alert(
+                    context,
+                    "⛔ Epic Bot Blocked by Anti-Bot Gate",
+                    f"Store page returned `{page_title}` on this runner IP.\n"
+                    "Cloud datacenter IPs are often challenged by Cloudflare; try running locally on your residential IP or refresh `EPIC_SESSION_BASE64`.",
+                )
+                return False
+
             await _dismiss_interstitials(page)
 
             login_needed = False
@@ -1285,11 +1327,21 @@ async def main_job():
                 success = await attempt_auto_login(page, context=context)
                 if not success:
                     logger.critical("⛔ Auto-Login Failed. Exiting.")
-                    return
+                    return False
                 await page.goto(
                     "https://store.epicgames.com/en-US/free-games",
                     wait_until="domcontentloaded",
                 )
+                page_title = await page.title()
+                if is_bot_challenge_page(page_title, page.url):
+                    logger.critical(
+                        f"⛔ Blocked by anti-bot verification ('{page_title}') after login."
+                    )
+                    try:
+                        await page.screenshot(path="debug_challenge_blocked.png")
+                    except Exception:
+                        pass
+                    return False
                 await _dismiss_interstitials(page)
 
             detected_games = await _discover_free_now_games(page)
@@ -1305,10 +1357,21 @@ async def main_job():
                 else:
                     games_to_process.append(game)
 
-            if len(games_to_process) == 0:
+            if len(detected_games) == 0:
+                current_title = await page.title()
+                logger.warning(
+                    f"⚠️ No 'Free Now' offers found on page (title='{current_title}', url='{page.url}')."
+                )
+                try:
+                    await page.screenshot(path="debug_free_games.png")
+                except Exception:
+                    pass
+                run_ok = False
+            elif len(games_to_process) == 0:
                 logger.info(
                     f"🎉 All {len(detected_games)} detected games are already in your sheet! All Games are Already Claimed!"
                 )
+                run_ok = True
             else:
                 logger.info(
                     f"📋 Found {len(games_to_process)} new games to process (Skipped {skipped_count} already owned)."
@@ -1344,6 +1407,7 @@ async def main_job():
                 ]
                 await asyncio.gather(*tasks)
                 logger.info("🏁 All tasks completed.")
+                run_ok = True
 
         except Exception as e:
             logger.critical(f"FATAL ERROR: {e}")
@@ -1362,6 +1426,7 @@ async def main_job():
     print("\n" + "=" * 40)
     print("Thanks for Using Me, Cr - Amit")
     print("=" * 40 + "\n")
+    return run_ok
 
 
 async def run_daemon():
@@ -1397,4 +1462,5 @@ if __name__ == "__main__":
     if args.daemon or daemon_env:
         asyncio.run(run_daemon())
     else:
-        asyncio.run(main_job())
+        success = asyncio.run(main_job())
+        sys.exit(0 if success else 1)
