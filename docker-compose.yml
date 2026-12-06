@@ -1,0 +1,24 @@
+services:
+  epic-claimer:
+    build: .
+    container_name: epic-games-auto-claimer
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      CI: "true"
+      BROWSER_CHANNEL: "chromium"
+      HEADLESS_MODE: "false"
+      DAEMON_MODE: "true"
+      RUN_ON_START: "true"
+      SCHEDULE_DAYS: "${SCHEDULE_DAYS:-thu,fri}"
+      SCHEDULE_TIME_UTC: "${SCHEDULE_TIME_UTC:-16:30}"
+    volumes:
+      - ./epic_browser_data:/app/epic_browser_data
+    command:
+      - xvfb-run
+      - -a
+      - --server-args=-screen 0 1920x1080x24
+      - python
+      - bot.py
+      - --daemon

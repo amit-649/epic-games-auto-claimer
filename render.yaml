@@ -1,0 +1,32 @@
+services:
+  - type: cron
+    name: epic-games-auto-claimer
+    runtime: docker
+    plan: starter
+    schedule: "30 16 * * 4,5"
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    dockerCommand: xvfb-run -a --server-args="-screen 0 1920x1080x24" python bot.py
+    envVars:
+      - key: CI
+        value: "true"
+      - key: BROWSER_CHANNEL
+        value: chromium
+      - key: HEADLESS_MODE
+        value: "false"
+      - key: MAX_CONCURRENT_GAMES
+        value: "2"
+      - key: GOOGLE_SHEET_NAME
+        value: EpicGamesLog
+      - key: EPIC_EMAIL
+        sync: false
+      - key: EPIC_PASSWORD
+        sync: false
+      - key: EPIC_TOTP_SECRET
+        sync: false
+      - key: EPIC_SESSION_BASE64
+        sync: false
+      - key: DISCORD_WEBHOOK_URL
+        sync: false
+      - key: GOOGLE_CREDENTIALS_BASE64
+        sync: false

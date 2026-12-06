@@ -3,6 +3,8 @@
 credentials.json
 epic_session.json
 service_account.json
+cookies.json
+*.cookies.json
 
 # --- Browser Data ---
 epic_browser_data/
@@ -22,5 +24,6 @@ build/
 # --- Python Junk ---
 __pycache__/
 *.pyc
+.pytest_cache/
 venv/
 .venv/

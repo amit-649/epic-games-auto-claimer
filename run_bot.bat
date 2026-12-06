@@ -1,5 +1,9 @@
 @echo off
-cd /d "D:\P-Projects"
-call venv\Scripts\activate.bat
+cd /d "%~dp0"
+if exist "venv\Scripts\activate.bat" (
+    call "venv\Scripts\activate.bat"
+) else if exist ".venv\Scripts\activate.bat" (
+    call ".venv\Scripts\activate.bat"
+)
 python bot.py
-exit
+exit /b %ERRORLEVEL%

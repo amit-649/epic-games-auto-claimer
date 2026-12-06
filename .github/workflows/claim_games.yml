@@ -1,21 +1,23 @@
-name: Epic Games Weekly Auto-Claimer (Thursday & Friday 10:00 PM IST)
+name: Epic Games Auto-Claimer
 
 on:
   schedule:
-    # Thursday 16:30 UTC = 10:00 PM IST (30 min after Epic Games free drop at 11:00 AM EST)
+    # Thursday 16:30 UTC = 10:00 PM IST (30 min after Epic Games weekly drop at 11:00 AM EST)
     - cron: '30 16 * * 4'
-    # Friday 16:30 UTC = 10:00 PM IST (Backup check to guarantee no title is missed)
+    # Friday 16:30 UTC = 10:00 PM IST (Backup run & Friday holiday drops)
     - cron: '30 16 * * 5'
+    # December Daily Holiday Mystery Games (uncomment line below in mid-Dec through early Jan):
+    # - cron: '30 16 * * *'
   workflow_dispatch:
     inputs:
       headless:
-        description: 'Run in headless mode'
+        description: 'Run headless without Xvfb virtual display (false recommended)'
         required: false
-        default: 'true'
+        default: 'false'
         type: choice
         options:
-          - 'true'
           - 'false'
+          - 'true'
 
 concurrency:
   group: epic-auto-claimer
@@ -50,11 +52,12 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
-      - name: Install Playwright Chromium & System Dependencies
+      - name: Install Playwright Chromium, Xvfb & System Dependencies
         run: |
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends xvfb
           playwright install --with-deps chromium
 
-      - name: Run Epic Games Auto-Claimer
+      - name: Run Epic Games Auto-Claimer (Xvfb Virtual Display)
         env:
           EPIC_EMAIL: ${{ secrets.EPIC_EMAIL }}
           EPIC_PASSWORD: ${{ secrets.EPIC_PASSWORD }}
@@ -63,11 +66,13 @@ jobs:
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
           GOOGLE_SHEET_NAME: ${{ secrets.GOOGLE_SHEET_NAME }}
           GOOGLE_CREDENTIALS_BASE64: ${{ secrets.GOOGLE_CREDENTIALS_BASE64 }}
-          HEADLESS_MODE: ${{ github.event.inputs.headless || 'true' }}
+          HEADLESS_MODE: ${{ github.event.inputs.headless || 'false' }}
+          MAX_CONCURRENT_GAMES: '2'
+          BROWSER_CHANNEL: 'chromium'
           CI: 'true'
           GITHUB_ACTIONS: 'true'
         run: |
-          python bot.py
+          xvfb-run -a --server-args="-screen 0 1920x1080x24" python bot.py
 
       - name: Upload Logs & Debug Artifacts
         if: always()
@@ -77,8 +82,6 @@ jobs:
           path: |
             bot.log
             claimed_games_lite.csv
-            epic_session.json
             *.png
           retention-days: 7
           if-no-files-found: ignore
-
