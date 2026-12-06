@@ -196,6 +196,20 @@ def load_session_cookies(path: str = "epic_session.json") -> list[dict]:
     return normalize_cookies(data)
 
 
+def has_active_epic_session(cookies: list[dict], now_ts: float | None = None) -> bool:
+    """Returns True if the browser context already holds an unexpired Epic auth cookie."""
+    import time
+
+    now = time.time() if now_ts is None else now_ts
+    for c in cookies or []:
+        name = c.get("name") or ""
+        if name in ("EPIC_SSO", "EPIC_SSO_RM", "EPIC_BEARER_TOKEN") or name.startswith("EPIC_AUTH_"):
+            expires = c.get("expires")
+            if expires is None or expires <= 0 or expires > now:
+                return True
+    return False
+
+
 def _decode_secret_bytes(raw_value: str) -> bytes:
     """Decodes base64 (or raw JSON) secret text cleanly before writing any file."""
     cleaned = raw_value.strip().lstrip("\ufeff").strip()
@@ -1261,15 +1275,19 @@ async def main_job() -> bool:
                 context_kwargs.pop("executable_path", None)
                 context = await p.chromium.launch_persistent_context(**context_kwargs)
 
-            # Inject session cookies if epic_session.json exists
-            if os.path.exists("epic_session.json"):
+            # Seed from epic_session.json only if persistent browser has no active session (or CI secret is set)
+            existing_cookies = await context.cookies("https://store.epicgames.com")
+            force_seed = bool(os.getenv("EPIC_SESSION_BASE64"))
+            if os.path.exists("epic_session.json") and (
+                force_seed or not has_active_epic_session(existing_cookies)
+            ):
                 try:
                     cookies = load_session_cookies("epic_session.json")
                     if cookies:
                         try:
                             await context.add_cookies(cookies)
                             logger.info(
-                                f"🍪 Injected {len(cookies)} cookies from epic_session.json"
+                                f"🍪 Seeded {len(cookies)} cookies from epic_session.json"
                             )
                         except Exception:
                             added = 0
@@ -1280,10 +1298,12 @@ async def main_job() -> bool:
                                 except Exception:
                                     pass
                             logger.info(
-                                f"🍪 Injected {added}/{len(cookies)} cookies from epic_session.json"
+                                f"🍪 Seeded {added}/{len(cookies)} cookies from epic_session.json"
                             )
                 except Exception as e:
                     logger.warning(f"Could not inject epic_session.json cookies: {e}")
+            elif has_active_epic_session(existing_cookies):
+                logger.info("🔐 Using active persistent session from browser profile.")
 
             page = context.pages[0] if context.pages else await context.new_page()
 

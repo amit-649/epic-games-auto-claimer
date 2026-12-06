@@ -776,3 +776,19 @@ def test_decode_secret_bytes_and_bot_challenge_detection(tmp_path, monkeypatch):
     assert bot.is_bot_challenge_page("Attention Required! | Cloudflare")
     assert not bot.is_bot_challenge_page("Free Games Every Week - Epic Games Store", "https://store.epicgames.com/en-US/free-games")
 
+
+def test_has_active_epic_session():
+    now = 1_700_000_000.0
+    assert bot.has_active_epic_session(
+        [{"name": "EPIC_SSO", "expires": now + 3600}], now_ts=now
+    )
+    assert bot.has_active_epic_session(
+        [{"name": "EPIC_AUTH_1234", "expires": -1}], now_ts=now
+    )
+    assert not bot.has_active_epic_session(
+        [{"name": "EPIC_SSO", "expires": now - 10}], now_ts=now
+    )
+    assert not bot.has_active_epic_session(
+        [{"name": "cf_clearance", "expires": now + 3600}], now_ts=now
+    )
+
