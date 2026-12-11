@@ -792,3 +792,63 @@ def test_has_active_epic_session():
         [{"name": "cf_clearance", "expires": now + 3600}], now_ts=now
     )
 
+
+@pytest.mark.asyncio
+async def test_main_job_alerts_and_returns_false_on_post_discovery_challenge(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("HEADLESS_MODE", raising=False)
+    monkeypatch.delenv("CI", raising=False)
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+    monkeypatch.setenv("BROWSER_DATA_DIR", str(tmp_path / "browser_data"))
+    monkeypatch.setattr(bot, "CREDENTIALS_FILE", str(tmp_path / "missing.json"))
+    monkeypatch.setattr(bot, "CSV_FILE", str(tmp_path / "claimed.csv"))
+
+    # On Windows/macOS local desktop without CI env, HEADLESS_MODE defaults to False
+    bot.reload_config()
+    if os.name == "nt" or sys.platform == "darwin":
+        assert bot.HEADLESS_MODE is False
+
+    page = MagicMock()
+    page.url = "https://store.epicgames.com/en-US/free-games"
+    page.goto = AsyncMock()
+    # Initial title before Turnstile swaps it, then post-discovery Cloudflare title
+    page.title = AsyncMock(side_effect=["Epic Games Store", "Just a moment..."])
+    page.screenshot = AsyncMock()
+    page.locator.return_value.first.is_visible = AsyncMock(return_value=False)
+    page.get_by_role.return_value.is_visible = AsyncMock(return_value=False)
+
+    context = MagicMock()
+    context.cookies = AsyncMock(return_value=[])
+    context.pages = [page]
+    context.storage_state = AsyncMock()
+    context.close = AsyncMock()
+
+    chromium = MagicMock()
+    chromium.launch_persistent_context = AsyncMock(return_value=context)
+    playwright_obj = MagicMock()
+    playwright_obj.chromium = chromium
+
+    class FakePW:
+        async def __aenter__(self):
+            return playwright_obj
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+    alerts = []
+
+    async def fake_alert(ctx, title, msg, color=15548997):
+        alerts.append((title, msg))
+
+    monkeypatch.setattr(bot, "async_playwright", lambda: FakePW())
+    monkeypatch.setattr(bot, "_dismiss_interstitials", AsyncMock())
+    monkeypatch.setattr(bot, "_discover_free_now_games", AsyncMock(return_value=[]))
+    monkeypatch.setattr(bot, "send_discord_alert", fake_alert)
+
+    ok = await bot.main_job()
+    assert ok is False
+    assert len(alerts) == 1
+    assert "Anti-Bot Gate" in alerts[0][0]
+    page.screenshot.assert_awaited_with(path="debug_challenge_blocked.png")
+
+

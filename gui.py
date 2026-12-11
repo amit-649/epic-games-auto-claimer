@@ -139,7 +139,7 @@ class EpicBotGUI(ctk.CTk):
             text_color=COLOR_TEXT_WHITE,
         )
         self.switch_headless.grid(row=9, column=0, padx=20, pady=20, sticky="w")
-        if os.getenv("HEADLESS_MODE", "True").lower() == "true":
+        if os.getenv("HEADLESS_MODE", bot._default_headless_mode()).lower() == "true":
             self.switch_headless.select()
 
         # --- BUTTONS ---

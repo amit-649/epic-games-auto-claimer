@@ -230,13 +230,23 @@ def is_bot_challenge_page(title: str | None, url: str | None = None) -> bool:
     )
 
 
+def _default_headless_mode() -> str:
+    is_ci = (
+        os.getenv("CI", "false").lower() == "true"
+        or os.getenv("GITHUB_ACTIONS", "false").lower() == "true"
+    )
+    if not is_ci and (os.name == "nt" or sys.platform == "darwin"):
+        return "false"
+    return "true"
+
+
 # --- CONFIGURATION ---
 USER_DATA_DIR = os.getenv("BROWSER_DATA_DIR", "./epic_browser_data")
 CREDENTIALS_FILE = os.getenv("GOOGLE_CREDENTIALS_FILE", "credentials.json")
 SHEET_NAME = os.getenv("GOOGLE_SHEET_NAME", "EpicGamesLog")
 CSV_FILE = "claimed_games_lite.csv"  # Local fallback file
 MAX_CONCURRENT_GAMES = _parse_positive_int(os.getenv("MAX_CONCURRENT_GAMES"), 2)
-HEADLESS_MODE = os.getenv("HEADLESS_MODE", "True").lower() == "true"
+HEADLESS_MODE = os.getenv("HEADLESS_MODE", _default_headless_mode()).lower() == "true"
 DISCORD_WEBHOOK_URL = os.getenv("DISCORD_WEBHOOK_URL")
 
 # --- GLOBAL VARIABLES ---
@@ -300,7 +310,7 @@ def reload_config():
     EPIC_EMAIL = (os.getenv("EPIC_EMAIL") or "").strip()
     EPIC_PASSWORD = os.getenv("EPIC_PASSWORD") or ""
     EPIC_TOTP_SECRET = re.sub(r"\s+", "", os.getenv("EPIC_TOTP_SECRET") or "")
-    HEADLESS_MODE = os.getenv("HEADLESS_MODE", "True").lower() == "true"
+    HEADLESS_MODE = os.getenv("HEADLESS_MODE", _default_headless_mode()).lower() == "true"
     webhook = (os.getenv("DISCORD_WEBHOOK_URL") or "").strip()
     DISCORD_WEBHOOK_URL = webhook if _is_valid_webhook(webhook) else None
 
@@ -1379,13 +1389,28 @@ async def main_job() -> bool:
 
             if len(detected_games) == 0:
                 current_title = await page.title()
-                logger.warning(
-                    f"⚠️ No 'Free Now' offers found on page (title='{current_title}', url='{page.url}')."
-                )
-                try:
-                    await page.screenshot(path="debug_free_games.png")
-                except Exception:
-                    pass
+                if is_bot_challenge_page(current_title, page.url):
+                    logger.critical(
+                        f"⛔ Blocked by anti-bot verification ('{current_title}') on {page.url}."
+                    )
+                    try:
+                        await page.screenshot(path="debug_challenge_blocked.png")
+                    except Exception:
+                        pass
+                    await send_discord_alert(
+                        context,
+                        "⛔ Epic Bot Blocked by Anti-Bot Gate",
+                        f"Store page returned `{current_title}` on this runner IP.\n"
+                        "Cloud datacenter IPs or headless browsers are often challenged by Cloudflare; try running locally with `HEADLESS_MODE=false` or refresh `EPIC_SESSION_BASE64`.",
+                    )
+                else:
+                    logger.warning(
+                        f"⚠️ No 'Free Now' offers found on page (title='{current_title}', url='{page.url}')."
+                    )
+                    try:
+                        await page.screenshot(path="debug_free_games.png")
+                    except Exception:
+                        pass
                 run_ok = False
             elif len(games_to_process) == 0:
                 logger.info(

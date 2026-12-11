@@ -21,7 +21,7 @@ GOOGLE_CREDENTIALS_BASE64=
 
 # --- 🤖 BOT & BROWSER SETTINGS ---
 # Set 'false' locally or inside Linux Xvfb containers (recommended for checkout reliability)
-HEADLESS_MODE=true
+HEADLESS_MODE=false
 MAX_CONCURRENT_GAMES=2
 BROWSER_DATA_DIR=./epic_browser_data
 # Use 'brave' or 'chrome' locally, or 'chromium' on Linux/CI/Docker
