@@ -765,6 +765,54 @@ async def _submit_otp_code(page, otp_input, code: str):
         await otp_input.press("Enter")
 
 
+async def _has_visible_captcha(page) -> bool:
+    """Detects visible CAPTCHA challenge iframes (ignoring hidden background anti-bot frames)."""
+    selectors = (
+        "iframe[title*='arkose' i], iframe[src*='arkose' i], "
+        "iframe[src*='hcaptcha' i], iframe[title*='hcaptcha' i]"
+    )
+    try:
+        frames = await page.locator(selectors).all()
+    except Exception:
+        return False
+
+    for frame in frames:
+        try:
+            if not await frame.is_visible():
+                continue
+            box = await frame.bounding_box()
+            if isinstance(box, dict) and box.get("width", 0) > 40 and box.get("height", 0) > 40:
+                if box.get("x", 0) >= 0 and box.get("y", 0) >= 0:
+                    return True
+        except Exception:
+            continue
+    return False
+
+
+async def _wait_for_in_viewport_input(
+    page, selector: str, timeout_seconds: float = 20.0
+):
+    """Waits for a form input to be visible inside the viewport (skipping off-screen inputs)."""
+    start = datetime.now()
+    while (datetime.now() - start).total_seconds() < timeout_seconds:
+        try:
+            loc = page.locator(selector).first
+            if await loc.is_visible():
+                box = await loc.bounding_box()
+                if (
+                    isinstance(box, dict)
+                    and box.get("x", -1) >= 0
+                    and box.get("y", -1) >= 0
+                    and box.get("width", 0) > 20
+                    and box.get("height", 0) > 10
+                ):
+                    return loc
+        except Exception:
+            pass
+        await asyncio.sleep(0.5)
+    raise TimeoutError(f"Timed out waiting for in-viewport input: {selector}")
+
+
 # --- ROBUST AUTO-LOGIN FUNCTION ---
 async def attempt_auto_login(page, context=None):
     logger.info("🤖 Session expired. Attempting God Mode Auto-Login...")
@@ -844,22 +892,62 @@ async def attempt_auto_login(page, context=None):
             pass
 
         logger.info("Typing email...")
-        await email_input.wait_for(state="visible", timeout=15000)
+        email_input = await _wait_for_in_viewport_input(
+            page, "input[name='email'], input[type='email']", timeout_seconds=15
+        )
         await email_input.fill(EPIC_EMAIL)
-        await email_input.press("Enter")
-        await asyncio.sleep(2)
+        continue_btn = page.locator("button[type='submit'], button:has-text('Continue')").first
+        try:
+            if await continue_btn.is_visible() and await continue_btn.is_enabled():
+                await continue_btn.click()
+            else:
+                await email_input.press("Enter")
+        except Exception:
+            await email_input.press("Enter")
+
+        # Wait for the password input to move into the viewport (Epic hides it at x=-9595 beforehand)
+        pass_input = None
+        pass_wait_start = datetime.now()
+        while (datetime.now() - pass_wait_start).total_seconds() < 25:
+            if await _has_visible_captcha(page):
+                logger.critical(
+                    "⛔ CAPTCHA DETECTED! Please refresh your session locally via auth.py and update EPIC_SESSION_BASE64."
+                )
+                await page.screenshot(path="login_failed_captcha.png")
+                if context is not None:
+                    await send_discord_alert(
+                        context,
+                        "⛔ Epic Bot Blocked by Login CAPTCHA",
+                        "Epic login presented a visual CAPTCHA after email submission.\n"
+                        "Run `python auth.py` locally to sign in once and save `epic_session.json`.",
+                    )
+                return False
+            try:
+                pass_input = await _wait_for_in_viewport_input(
+                    page, "input[name='password'], input[type='password']", timeout_seconds=1
+                )
+                break
+            except TimeoutError:
+                await asyncio.sleep(0.5)
+
+        if pass_input is None:
+            raise TimeoutError("Password field did not appear after submitting email")
 
         logger.info("Typing password...")
-        pass_input = page.locator("input[name='password'], input[type='password']").first
-        await pass_input.wait_for(state="visible", timeout=10000)
         await pass_input.fill(EPIC_PASSWORD)
-        await pass_input.press("Enter")
+        submit_pass_btn = page.locator(
+            "button[type='submit'], button:has-text('Sign in'), button:has-text('Log in'), button:has-text('Continue')"
+        ).first
+        try:
+            if await submit_pass_btn.is_visible() and await submit_pass_btn.is_enabled():
+                await submit_pass_btn.click()
+            else:
+                await pass_input.press("Enter")
+        except Exception:
+            await pass_input.press("Enter")
         await asyncio.sleep(5)
 
-        if (
-            await page.locator("iframe[title*='arkose' i], iframe[src*='arkose' i]").count() > 0
-            or await page.locator("iframe[src*='hcaptcha' i]").count() > 0
-        ):
+        if await _has_visible_captcha(page):
             logger.critical(
                 "⛔ CAPTCHA DETECTED! Please refresh your session locally via auth.py and update EPIC_SESSION_BASE64."
             )
