@@ -268,6 +268,7 @@ def _default_headless_mode() -> str:
 USER_DATA_DIR = os.getenv("BROWSER_DATA_DIR", "./epic_browser_data")
 CREDENTIALS_FILE = os.getenv("GOOGLE_CREDENTIALS_FILE", "credentials.json")
 SHEET_NAME = os.getenv("GOOGLE_SHEET_NAME", "EpicGamesLog")
+SHEET_URL = (os.getenv("GOOGLE_SHEET_URL") or os.getenv("GOOGLE_SHEET_ID") or "").strip()
 CSV_FILE = "claimed_games_lite.csv"  # Local fallback file
 MAX_CONCURRENT_GAMES = _parse_positive_int(os.getenv("MAX_CONCURRENT_GAMES"), 2)
 HEADLESS_MODE = os.getenv("HEADLESS_MODE", _default_headless_mode()).lower() == "true"
@@ -328,7 +329,7 @@ DAY_MAP = {
 def reload_config():
     """Refreshes configuration variables from .env and environment."""
     global EPIC_EMAIL, EPIC_PASSWORD, EPIC_TOTP_SECRET, HEADLESS_MODE, AUTO_LOGIN
-    global DISCORD_WEBHOOK_URL, USER_DATA_DIR, CREDENTIALS_FILE, SHEET_NAME
+    global DISCORD_WEBHOOK_URL, USER_DATA_DIR, CREDENTIALS_FILE, SHEET_NAME, SHEET_URL
     global MAX_CONCURRENT_GAMES
 
     _load_env_file(override=True)
@@ -343,6 +344,7 @@ def reload_config():
     USER_DATA_DIR = os.getenv("BROWSER_DATA_DIR", "./epic_browser_data")
     CREDENTIALS_FILE = os.getenv("GOOGLE_CREDENTIALS_FILE", "credentials.json")
     SHEET_NAME = os.getenv("GOOGLE_SHEET_NAME", "EpicGamesLog")
+    SHEET_URL = (os.getenv("GOOGLE_SHEET_URL") or os.getenv("GOOGLE_SHEET_ID") or "").strip()
     MAX_CONCURRENT_GAMES = _parse_positive_int(os.getenv("MAX_CONCURRENT_GAMES"), 2)
 
 
@@ -440,6 +442,19 @@ def init_csv():
             logger.error(f"❌ Failed to init CSV: {e}")
 
 
+def extract_google_sheet_id(value: str | None) -> str | None:
+    """Extracts a Google Spreadsheet ID from a sharing URL or bare ID string."""
+    raw = (value or "").strip()
+    if not raw:
+        return None
+    m = re.search(r"/spreadsheets/d/([a-zA-Z0-9_-]+)", raw)
+    if m:
+        return m.group(1)
+    if re.fullmatch(r"[a-zA-Z0-9_-]{25,}", raw):
+        return raw
+    return None
+
+
 def init_sheets():
     """Initializes Google Sheets (or falls back to CSV Lite Mode) cleanly per run."""
     global gsheet_client, gsheet_sheet, claimed_cache, LITE_MODE
@@ -511,7 +526,12 @@ def init_sheets():
             CREDENTIALS_FILE, scopes=scope
         )
         client = gspread.authorize(creds)
-        sheet = client.open(SHEET_NAME).sheet1
+        sheet_id = extract_google_sheet_id(SHEET_URL) or extract_google_sheet_id(SHEET_NAME)
+        sheet_label = sheet_id or SHEET_NAME
+        if sheet_id:
+            sheet = client.open_by_key(sheet_id).sheet1
+        else:
+            sheet = client.open(SHEET_NAME).sheet1
 
         loaded_urls = set()
         try:
@@ -527,7 +547,7 @@ def init_sheets():
             gsheet_sheet = sheet
             claimed_cache = loaded_urls
 
-        logger.info(f"✅ Connected to Google Sheet: {SHEET_NAME}")
+        logger.info(f"✅ Connected to Google Sheet: {sheet_label}")
         logger.info(f"📚 Loaded {len(claimed_cache)} existing games from sheet.")
 
     except Exception as e:
@@ -1117,6 +1137,33 @@ async def _wait_for_enabled_button(button, timeout_seconds: int = 20) -> bool:
     return False
 
 
+async def _find_purchase_cta_button(page, timeout_ms: int = 20000):
+    """Finds the store page's main purchase CTA button (Get / In Library / Owned), with or without data-testid."""
+    legacy_cta = page.get_by_test_id("purchase-cta-button")
+    try:
+        await legacy_cta.wait_for(state="visible", timeout=min(1500, timeout_ms))
+        return legacy_cta
+    except Exception:
+        pass
+
+    cta_re = re.compile(
+        r"^\s*(get|in\s+library|owned|buy\s+now|purchase|unavailable|loading)\s*$",
+        re.IGNORECASE,
+    )
+    deadline = datetime.now() + timedelta(milliseconds=max(500, timeout_ms))
+    while datetime.now() < deadline:
+        for selector in ("aside button", "button"):
+            try:
+                loc = page.locator(selector).filter(has_text=cta_re).first
+                if await loc.is_visible():
+                    return loc
+            except Exception:
+                continue
+        await asyncio.sleep(0.5)
+
+    raise TimeoutError(f"Purchase CTA button did not appear within {timeout_ms}ms")
+
+
 async def _wait_for_order_confirmation(page, purchase_frame, place_order_btn, game_title: str):
     """Waits for purchase confirmation across parent page, purchase iframe, or CTA state."""
     confirm_pattern = re.compile(
@@ -1152,6 +1199,14 @@ async def _wait_for_order_confirmation(page, purchase_frame, place_order_btn, ga
         try:
             cta_text = (await page.get_by_test_id("purchase-cta-button").text_content() or "").lower()
             if "in library" in cta_text or "owned" in cta_text:
+                return True
+        except Exception:
+            pass
+        try:
+            owned_btn = page.locator("aside button, button").filter(
+                has_text=re.compile(r"^\s*(in\s+library|owned)\s*$", re.IGNORECASE)
+            ).first
+            if await owned_btn.is_visible():
                 return True
         except Exception:
             pass
@@ -1196,9 +1251,8 @@ async def process_single_game(
 
             await _dismiss_interstitials(page)
 
-            cta_btn = page.get_by_test_id("purchase-cta-button")
             try:
-                await cta_btn.wait_for(state="visible", timeout=20000)
+                cta_btn = await _find_purchase_cta_button(page, timeout_ms=20000)
                 btn_text_raw = await cta_btn.text_content()
                 btn_text = btn_text_raw.lower().strip() if btn_text_raw else ""
 
@@ -1235,8 +1289,7 @@ async def process_single_game(
                             ):
                                 return
                             await _dismiss_interstitials(page)
-                            retry_cta = page.get_by_test_id("purchase-cta-button")
-                            await retry_cta.wait_for(state="visible", timeout=10000)
+                            retry_cta = await _find_purchase_cta_button(page, timeout_ms=10000)
                             updated_raw = await retry_cta.text_content()
                             updated_text = updated_raw.lower().strip() if updated_raw else ""
                             if "in library" in updated_text or "owned" in updated_text:
@@ -1250,11 +1303,35 @@ async def process_single_game(
 
                         logger.info(f"⏳ Waiting for Purchase Modal ({game_title})...")
                         purchase_frame = None
+                        checkout_captcha = False
                         for _ in range(30):
+                            if await _has_visible_captcha(page):
+                                checkout_captcha = True
+                                break
                             purchase_frame = await _find_purchase_frame(page)
                             if purchase_frame:
                                 break
                             await asyncio.sleep(1)
+
+                        if checkout_captcha:
+                            logger.critical(
+                                f"⛔ Checkout CAPTCHA triggered for {game_title}. Human verification is required."
+                            )
+                            try:
+                                await page.screenshot(
+                                    path=f"debug_checkout_captcha_{safe_title}.png"
+                                )
+                            except Exception:
+                                pass
+                            await log_to_sheet(
+                                game_title, game_url, status="Blocked - Checkout CAPTCHA"
+                            )
+                            await send_discord_alert(
+                                context,
+                                f"⛔ Checkout CAPTCHA: {game_title}",
+                                "Epic Store requested a human security check during checkout. Please claim this game manually in Brave.",
+                            )
+                            return
 
                         if purchase_frame:
                             try:
@@ -1338,11 +1415,12 @@ async def process_single_game(
 
 async def _discover_free_now_games(page) -> list[dict[str, str]]:
     """Scrolls Epic Free Games page and extracts unique active 'Free Now' offers."""
-    for fraction in (0.4, 0.8, 1.0):
+    for fraction in (0.4, 0.8, 1.0, 0.0):
         await page.evaluate(f"window.scrollTo(0, document.body.scrollHeight * {fraction})")
-        await asyncio.sleep(1.5)
+        await asyncio.sleep(1.2)
 
     free_now_re = re.compile(r"\bfree\s+now\b", re.IGNORECASE)
+    free_now_loose_re = re.compile(r"free\s+now", re.IGNORECASE)
     try:
         await page.get_by_text(free_now_re).first.wait_for(state="visible", timeout=30000)
     except Exception:
@@ -1351,9 +1429,10 @@ async def _discover_free_now_games(page) -> list[dict[str, str]]:
     detected_games = []
     seen_urls = set()
 
-    # Match card links containing '/p/' or '/bundles/' with 'Free Now' text (tag-agnostic)
+    # Match card links containing '/p/' or '/bundles/' with 'Free Now' text.
+    # Avoid \b inside Playwright's has_text regex because Epic concatenates adjacent nodes without spaces (e.g. 'EditionFree Now').
     free_links = page.locator("a[href*='/p/'], a[href*='/bundles/']").filter(
-        has_text=free_now_re
+        has_text=free_now_loose_re
     )
     count = await free_links.count()
     logger.info(f"Found {count} candidate offer cards with 'Free Now'.")
@@ -1363,6 +1442,12 @@ async def _discover_free_now_games(page) -> list[dict[str, str]]:
             link = free_links.nth(i)
             if not await link.is_visible(timeout=2000):
                 continue
+            try:
+                card_text = await link.inner_text()
+                if card_text and not free_now_re.search(card_text):
+                    continue
+            except Exception:
+                pass
             url_raw = await link.get_attribute("href")
             if not url_raw:
                 continue
@@ -1372,7 +1457,7 @@ async def _discover_free_now_games(page) -> list[dict[str, str]]:
             seen_urls.add(full_url)
 
             title = "Unknown Game"
-            title_loc = link.get_by_test_id("offer-card-title").first
+            title_loc = link.locator("[data-testid='offer-card-title'], h6, h2, h3").first
             if await title_loc.is_visible():
                 title = await title_loc.text_content()
             elif url_raw:

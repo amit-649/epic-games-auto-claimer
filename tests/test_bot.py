@@ -185,6 +185,7 @@ def test_init_sheets_resets_state_and_uses_google_auth(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(bot, "CREDENTIALS_FILE", str(tmp_path / "missing.json"))
     monkeypatch.setattr(bot, "CSV_FILE", str(tmp_path / "claimed.csv"))
+    monkeypatch.setattr(bot, "SHEET_URL", "")
 
     # First run: Lite mode
     bot.init_sheets()
@@ -760,6 +761,7 @@ def test_decode_secret_bytes_and_bot_challenge_detection(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(bot, "CREDENTIALS_FILE", str(tmp_path / "missing.json"))
     monkeypatch.setattr(bot, "CSV_FILE", str(tmp_path / "claimed.csv"))
+    monkeypatch.setattr(bot, "SHEET_URL", "")
 
     # Invalid base64 must NOT leave behind an empty 0-byte epic_session.json
     monkeypatch.setenv("EPIC_SESSION_BASE64", "not-valid-base64-!!!")
@@ -1025,5 +1027,137 @@ async def test_main_job_respects_auto_login_false_and_never_clobbers_session(tmp
     assert "--enable-automation" in launch_calls[0]["ignore_default_args"]
     if not sys.platform.startswith("linux"):
         assert "--no-sandbox" not in launch_calls[0]["args"]
+
+
+def test_extract_google_sheet_id_and_open_by_key(tmp_path, monkeypatch):
+    assert (
+        bot.extract_google_sheet_id(
+            "https://docs.google.com/spreadsheets/d/1ycSzG0UeNkb61jDMhm3KCWTfh6QMRVeB8XpyFWF1hEg/edit?usp=sharing"
+        )
+        == "1ycSzG0UeNkb61jDMhm3KCWTfh6QMRVeB8XpyFWF1hEg"
+    )
+    assert bot.extract_google_sheet_id("EpicGamesLog") is None
+
+    monkeypatch.chdir(tmp_path)
+    creds_path = tmp_path / "creds.json"
+    creds_path.write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(bot, "CREDENTIALS_FILE", str(creds_path))
+    monkeypatch.setattr(
+        bot,
+        "SHEET_URL",
+        "https://docs.google.com/spreadsheets/d/1ycSzG0UeNkb61jDMhm3KCWTfh6QMRVeB8XpyFWF1hEg/edit",
+    )
+
+    fake_sheet = MagicMock()
+    fake_sheet.col_values.return_value = ["URL"]
+    fake_client = MagicMock()
+    fake_client.open_by_key.return_value.sheet1 = fake_sheet
+    fake_gspread = MagicMock()
+    fake_gspread.authorize.return_value = fake_client
+    fake_google_creds = MagicMock()
+
+    monkeypatch.setattr(bot, "gspread", fake_gspread)
+    monkeypatch.setattr(bot, "GoogleServiceAccountCredentials", fake_google_creds)
+
+    bot.init_sheets()
+    fake_client.open_by_key.assert_called_once_with("1ycSzG0UeNkb61jDMhm3KCWTfh6QMRVeB8XpyFWF1hEg")
+    assert bot.LITE_MODE is False
+
+
+@pytest.mark.asyncio
+async def test_discover_free_now_games_handles_concatenated_dom_text():
+    from playwright.async_api import async_playwright
+
+    html = """
+    <html><body>
+      <a href="/p/skull-and-bones--deluxe-edition">
+        <div><span>FREE NOW</span></div>
+        <h6>Skull and Bones Deluxe Edition</h6>
+        <span>Free Now - Dec 17 at 09:30 PM</span>
+      </a>
+      <a href="/p/mystery-game">
+        <div><span>Mystery Game</span></div>
+        <h6>Mystery Game</h6>
+      </a>
+    </body></html>
+    """
+    async with async_playwright() as p:
+        browser = await p.chromium.launch(headless=True)
+        try:
+            page = await browser.new_page()
+            await page.set_content(html)
+            games = await bot._discover_free_now_games(page)
+            assert games == [
+                {
+                    "title": "Skull and Bones Deluxe Edition",
+                    "url": "https://store.epicgames.com/p/skull-and-bones--deluxe-edition",
+                }
+            ]
+        finally:
+            await browser.close()
+
+
+@pytest.mark.asyncio
+async def test_find_purchase_cta_button_without_testid():
+    from playwright.async_api import async_playwright
+
+    html = """
+    <html><body>
+      <main><button>Add to Cart</button></main>
+      <aside><button>Get</button></aside>
+    </body></html>
+    """
+    async with async_playwright() as p:
+        browser = await p.chromium.launch(headless=True)
+        try:
+            page = await browser.new_page()
+            await page.set_content(html)
+            btn = await bot._find_purchase_cta_button(page, timeout_ms=4000)
+            assert (await btn.text_content()).strip() == "Get"
+        finally:
+            await browser.close()
+
+
+@pytest.mark.asyncio
+async def test_process_single_game_stops_cleanly_on_checkout_captcha(monkeypatch):
+    logged = []
+    alerts = []
+
+    async def fake_log(name, url, status="Claimed"):
+        logged.append((name, url, status))
+
+    async def fake_alert(ctx, title, msg, color=15548997):
+        alerts.append((title, msg))
+
+    monkeypatch.setattr(bot, "log_to_sheet", fake_log)
+    monkeypatch.setattr(bot, "send_discord_alert", fake_alert)
+    monkeypatch.setattr(bot.asyncio, "sleep", AsyncMock())
+    monkeypatch.setattr(bot, "_has_visible_captcha", AsyncMock(return_value=True))
+
+    page = MagicMock()
+    page.url = "https://store.epicgames.com/en-US/p/captcha-game"
+    page.goto = AsyncMock()
+    page.wait_for_load_state = AsyncMock()
+    page.screenshot = AsyncMock()
+    page.close = AsyncMock()
+    page.bring_to_front = AsyncMock()
+    page.frames = []
+    page.locator.return_value.first.is_visible = AsyncMock(return_value=False)
+
+    cta = MagicMock()
+    cta.wait_for = AsyncMock()
+    cta.text_content = AsyncMock(return_value="Get")
+    cta.scroll_into_view_if_needed = AsyncMock()
+    cta.click = AsyncMock()
+    page.get_by_test_id.return_value = cta
+
+    context = MagicMock()
+    context.new_page = AsyncMock(return_value=page)
+
+    await bot.process_single_game(context, page.url, "Captcha Game", asyncio.Semaphore(1))
+
+    assert logged == [("Captcha Game", page.url, "Blocked - Checkout CAPTCHA")]
+    assert len(alerts) == 1
+    assert "Checkout CAPTCHA" in alerts[0][0]
 
 

@@ -15,6 +15,7 @@ DISCORD_WEBHOOK_URL=https://discord.com/api/webhooks/YOUR_WEBHOOK_HERE
 
 # --- 📊 GOOGLE SHEETS (Optional - falls back to claimed_games_lite.csv if omitted) ---
 GOOGLE_SHEET_NAME=EpicGamesLog
+GOOGLE_SHEET_URL=
 GOOGLE_CREDENTIALS_FILE=credentials.json
 # Or paste Base64 / raw JSON for cloud hosting:
 GOOGLE_CREDENTIALS_BASE64=
