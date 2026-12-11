@@ -1133,6 +1133,7 @@ async def test_process_single_game_stops_cleanly_on_checkout_captcha(monkeypatch
     monkeypatch.setattr(bot, "send_discord_alert", fake_alert)
     monkeypatch.setattr(bot.asyncio, "sleep", AsyncMock())
     monkeypatch.setattr(bot, "_has_visible_captcha", AsyncMock(return_value=True))
+    monkeypatch.setattr(bot, "CAPTCHA_WAIT_SECONDS", 0)
 
     page = MagicMock()
     page.url = "https://store.epicgames.com/en-US/p/captcha-game"
@@ -1159,5 +1160,109 @@ async def test_process_single_game_stops_cleanly_on_checkout_captcha(monkeypatch
     assert logged == [("Captcha Game", page.url, "Blocked - Checkout CAPTCHA")]
     assert len(alerts) == 1
     assert "Checkout CAPTCHA" in alerts[0][0]
+
+
+@pytest.mark.asyncio
+async def test_init_sheets_and_csv_ignore_blocked_rows(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    csv_path = tmp_path / "claimed.csv"
+    csv_path.write_text(
+        "Game Name,URL,Timestamp,Status\n"
+        "Claimed Game,https://store.epicgames.com/p/good-game,2026-12-10,Claimed\n"
+        "Blocked Game,https://store.epicgames.com/p/retry-game,2026-12-11,Blocked - Checkout CAPTCHA\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(bot, "CREDENTIALS_FILE", str(tmp_path / "missing.json"))
+    monkeypatch.setattr(bot, "CSV_FILE", str(csv_path))
+    monkeypatch.setattr(bot, "SHEET_URL", "")
+    bot.init_sheets()
+    assert "https://store.epicgames.com/p/good-game" in bot.claimed_cache
+    assert "https://store.epicgames.com/p/retry-game" not in bot.claimed_cache
+
+    # Sheets mode with get_all_values also skips Blocked/Failed rows
+    creds_path = tmp_path / "creds.json"
+    creds_path.write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(bot, "CREDENTIALS_FILE", str(creds_path))
+    fake_sheet = MagicMock()
+    fake_sheet.get_all_values.return_value = [
+        ["Game Name", "URL", "Timestamp", "Status"],
+        ["Claimed Game", "https://store.epicgames.com/p/good-game", "2026-12-10", "Claimed"],
+        ["Blocked Game", "https://store.epicgames.com/p/retry-game", "2026-12-11", "Blocked - Checkout CAPTCHA"],
+    ]
+    fake_client = MagicMock()
+    fake_client.open.return_value.sheet1 = fake_sheet
+    fake_gspread = MagicMock()
+    fake_gspread.authorize.return_value = fake_client
+    monkeypatch.setattr(bot, "gspread", fake_gspread)
+    monkeypatch.setattr(bot, "GoogleServiceAccountCredentials", MagicMock())
+    bot.init_sheets()
+    assert "https://store.epicgames.com/p/good-game" in bot.claimed_cache
+    assert "https://store.epicgames.com/p/retry-game" not in bot.claimed_cache
+
+
+@pytest.mark.asyncio
+async def test_headed_local_checkout_waits_for_human_captcha_completion(monkeypatch):
+    logged = []
+
+    async def fake_log(name, url, status="Claimed"):
+        logged.append((name, url, status))
+
+    monkeypatch.setattr(bot, "log_to_sheet", fake_log)
+    monkeypatch.setattr(bot, "send_discord_notification", AsyncMock())
+    monkeypatch.setattr(bot, "HEADLESS_MODE", False)
+    monkeypatch.delenv("CI", raising=False)
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+    monkeypatch.setattr(bot, "CAPTCHA_WAIT_SECONDS", 5)
+    monkeypatch.setattr(bot.asyncio, "sleep", AsyncMock())
+    monkeypatch.setattr(bot, "_has_visible_captcha", AsyncMock(return_value=True))
+
+    purchase_frame = MagicMock()
+    place_order_btn = MagicMock()
+    place_order_btn.wait_for = AsyncMock()
+    place_order_btn.is_visible = AsyncMock(return_value=True)
+    place_order_btn.is_enabled = AsyncMock(return_value=True)
+    place_order_btn.scroll_into_view_if_needed = AsyncMock()
+    place_order_btn.click = AsyncMock()
+    body_loc = MagicMock()
+    body_loc.inner_text = AsyncMock(return_value="Total $0.00")
+
+    def frame_locator(sel, **kw):
+        if sel == "button":
+            m = MagicMock()
+            m.first = place_order_btn
+            return m
+        return body_loc
+
+    purchase_frame.locator = frame_locator
+
+    # Simulate: first 2 polls show no purchase_frame yet (human solving CAPTCHA), 3rd poll yields purchase_frame!
+    monkeypatch.setattr(
+        bot,
+        "_find_purchase_frame",
+        AsyncMock(side_effect=[None, None, purchase_frame]),
+    )
+    monkeypatch.setattr(bot, "_wait_for_order_confirmation", AsyncMock(return_value=True))
+
+    page = MagicMock()
+    page.url = "https://store.epicgames.com/en-US/p/human-verified-game"
+    page.goto = AsyncMock()
+    page.wait_for_load_state = AsyncMock()
+    page.close = AsyncMock()
+    page.bring_to_front = AsyncMock()
+    page.locator.return_value.first.is_visible = AsyncMock(return_value=False)
+
+    cta = MagicMock()
+    cta.wait_for = AsyncMock()
+    cta.text_content = AsyncMock(return_value="Get")
+    cta.scroll_into_view_if_needed = AsyncMock()
+    cta.click = AsyncMock()
+    page.get_by_test_id.return_value = cta
+
+    context = MagicMock()
+    context.new_page = AsyncMock(return_value=page)
+
+    await bot.process_single_game(context, page.url, "Human Verified Game", asyncio.Semaphore(1))
+    place_order_btn.click.assert_awaited_once()
+    assert logged == [("Human Verified Game", page.url, "Claimed")]
 
 

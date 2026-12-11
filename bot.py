@@ -52,6 +52,29 @@ def _parse_positive_int(value: str | None, default: int = 2) -> int:
         return default
 
 
+def _parse_nonneg_int(value: str | None, default: int) -> int:
+    try:
+        parsed = int(value) if value is not None else default
+        return parsed if parsed >= 0 else default
+    except (TypeError, ValueError):
+        return default
+
+
+def _default_captcha_wait_seconds() -> int:
+    is_ci = (
+        os.getenv("CI", "false").lower() == "true"
+        or os.getenv("GITHUB_ACTIONS", "false").lower() == "true"
+    )
+    if is_ci:
+        return 0
+    return 120
+
+
+def _is_terminal_skip_status(status: str | None) -> bool:
+    s = (status or "").strip().lower()
+    return not s.startswith(("blocked", "failed", "error"))
+
+
 def _is_valid_webhook(url: str | None) -> bool:
     if not url:
         return False
@@ -273,6 +296,9 @@ CSV_FILE = "claimed_games_lite.csv"  # Local fallback file
 MAX_CONCURRENT_GAMES = _parse_positive_int(os.getenv("MAX_CONCURRENT_GAMES"), 2)
 HEADLESS_MODE = os.getenv("HEADLESS_MODE", _default_headless_mode()).lower() == "true"
 AUTO_LOGIN = os.getenv("AUTO_LOGIN", "true").lower() == "true"
+CAPTCHA_WAIT_SECONDS = _parse_nonneg_int(
+    os.getenv("CAPTCHA_WAIT_SECONDS"), _default_captcha_wait_seconds()
+)
 DISCORD_WEBHOOK_URL = os.getenv("DISCORD_WEBHOOK_URL")
 
 # --- GLOBAL VARIABLES ---
@@ -330,7 +356,7 @@ def reload_config():
     """Refreshes configuration variables from .env and environment."""
     global EPIC_EMAIL, EPIC_PASSWORD, EPIC_TOTP_SECRET, HEADLESS_MODE, AUTO_LOGIN
     global DISCORD_WEBHOOK_URL, USER_DATA_DIR, CREDENTIALS_FILE, SHEET_NAME, SHEET_URL
-    global MAX_CONCURRENT_GAMES
+    global MAX_CONCURRENT_GAMES, CAPTCHA_WAIT_SECONDS
 
     _load_env_file(override=True)
     EPIC_EMAIL = (os.getenv("EPIC_EMAIL") or "").strip()
@@ -338,6 +364,9 @@ def reload_config():
     EPIC_TOTP_SECRET = re.sub(r"\s+", "", os.getenv("EPIC_TOTP_SECRET") or "")
     HEADLESS_MODE = os.getenv("HEADLESS_MODE", _default_headless_mode()).lower() == "true"
     AUTO_LOGIN = os.getenv("AUTO_LOGIN", "true").lower() == "true"
+    CAPTCHA_WAIT_SECONDS = _parse_nonneg_int(
+        os.getenv("CAPTCHA_WAIT_SECONDS"), _default_captcha_wait_seconds()
+    )
     webhook = (os.getenv("DISCORD_WEBHOOK_URL") or "").strip()
     DISCORD_WEBHOOK_URL = webhook if _is_valid_webhook(webhook) else None
 
@@ -436,7 +465,9 @@ def init_csv():
                 next(reader, None)  # Skip Header
                 for row in reader:
                     if len(row) > 1 and row[1].strip():
-                        claimed_cache.add(normalize_game_url(row[1]))
+                        status = row[3] if len(row) > 3 else ""
+                        if _is_terminal_skip_status(status):
+                            claimed_cache.add(normalize_game_url(row[1]))
             logger.info(f"📚 [Lite] Loaded {len(claimed_cache)} games from {CSV_FILE}")
         except Exception as e:
             logger.error(f"❌ Failed to init CSV: {e}")
@@ -535,10 +566,23 @@ def init_sheets():
 
         loaded_urls = set()
         try:
-            urls = sheet.col_values(2)
-            if urls and urls[0].lower() == "url":
-                urls = urls[1:]
-            loaded_urls = {normalize_game_url(u) for u in urls if u and u.strip()}
+            all_rows = sheet.get_all_values() if hasattr(sheet, "get_all_values") else None
+            if isinstance(all_rows, list) and all_rows:
+                data_rows = (
+                    all_rows[1:]
+                    if len(all_rows[0]) > 1 and all_rows[0][1].strip().lower() == "url"
+                    else all_rows
+                )
+                for row in data_rows:
+                    if len(row) > 1 and row[1].strip():
+                        status = row[3] if len(row) > 3 else ""
+                        if _is_terminal_skip_status(status):
+                            loaded_urls.add(normalize_game_url(row[1]))
+            else:
+                urls = sheet.col_values(2)
+                if urls and urls[0].lower() == "url":
+                    urls = urls[1:]
+                loaded_urls = {normalize_game_url(u) for u in urls if u and u.strip()}
         except Exception as e:
             logger.warning(f"⚠️ Could not load cache: {e}")
 
@@ -1312,6 +1356,50 @@ async def process_single_game(
                             if purchase_frame:
                                 break
                             await asyncio.sleep(1)
+
+                        if checkout_captcha:
+                            is_ci = (
+                                os.getenv("CI", "false").lower() == "true"
+                                or os.getenv("GITHUB_ACTIONS", "false").lower() == "true"
+                            )
+                            if not HEADLESS_MODE and not is_ci and CAPTCHA_WAIT_SECONDS > 0:
+                                logger.warning(
+                                    f"⏸️ Security check required for {game_title}. Please complete it in the open browser window (waiting up to {CAPTCHA_WAIT_SECONDS}s)..."
+                                )
+                                try:
+                                    await page.bring_to_front()
+                                except Exception:
+                                    pass
+                                wait_deadline = datetime.now() + timedelta(
+                                    seconds=CAPTCHA_WAIT_SECONDS
+                                )
+                                already_owned = False
+                                while datetime.now() < wait_deadline:
+                                    purchase_frame = await _find_purchase_frame(page)
+                                    if purchase_frame:
+                                        checkout_captcha = False
+                                        break
+                                    try:
+                                        owned_btn = page.locator("aside button, button").filter(
+                                            has_text=re.compile(
+                                                r"^\s*(in\s+library|owned)\s*$", re.IGNORECASE
+                                            )
+                                        ).first
+                                        if await owned_btn.is_visible():
+                                            already_owned = True
+                                            checkout_captcha = False
+                                            break
+                                    except Exception:
+                                        pass
+                                    await asyncio.sleep(1)
+
+                                if already_owned:
+                                    logger.info(f"🎉 Claimed / In Library: {game_title}!")
+                                    await log_to_sheet(game_title, game_url, status="Claimed")
+                                    await send_discord_notification(
+                                        context, game_title, game_url, status="Claimed"
+                                    )
+                                    return
 
                         if checkout_captcha:
                             logger.critical(
