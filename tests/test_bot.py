@@ -884,17 +884,30 @@ async def test_attempt_auto_login_navigates_to_login_page_when_click_does_not_le
 
     email_input = MagicMock()
     email_input.wait_for = AsyncMock()
+    email_input.is_visible = AsyncMock(return_value=True)
+    email_input.bounding_box = AsyncMock(return_value={"x": 404, "y": 210, "width": 463, "height": 48})
     email_input.fill = AsyncMock()
     email_input.press = AsyncMock()
 
     pass_input = MagicMock()
     pass_input.wait_for = AsyncMock()
+    pass_input.is_visible = AsyncMock(return_value=True)
+    pass_input.bounding_box = AsyncMock(
+        side_effect=[
+            {"x": -9595, "y": 286, "width": 40, "height": 48},
+            {"x": 404, "y": 286, "width": 463, "height": 48},
+        ]
+    )
     pass_input.fill = AsyncMock()
 
     async def pass_enter(key):
         page.url = "https://store.epicgames.com/en-US/free-games"
 
     pass_input.press = AsyncMock(side_effect=pass_enter)
+
+    hidden_hcaptcha = MagicMock()
+    hidden_hcaptcha.is_visible = AsyncMock(return_value=False)
+    hidden_hcaptcha.bounding_box = AsyncMock(return_value={"x": 489, "y": 299, "width": 300, "height": 150})
 
     empty_loc = MagicMock()
     empty_loc.count = AsyncMock(return_value=0)
@@ -913,6 +926,10 @@ async def test_attempt_auto_login_navigates_to_login_page_when_click_does_not_le
             m = MagicMock()
             m.first = pass_input
             return m
+        if "arkose" in sel or "hcaptcha" in sel:
+            m = MagicMock()
+            m.all = AsyncMock(return_value=[hidden_hcaptcha])
+            return m
         return empty_loc
 
     page.locator = locator
@@ -923,5 +940,24 @@ async def test_attempt_auto_login_navigates_to_login_page_when_click_does_not_le
     assert "/id/login" in page.goto.call_args.args[0]
     email_input.fill.assert_awaited_once_with("user@example.com")
     pass_input.fill.assert_awaited_once_with("secret")
+
+
+@pytest.mark.asyncio
+async def test_has_visible_captcha_ignores_hidden_and_flags_visible_challenge():
+    hidden = MagicMock()
+    hidden.is_visible = AsyncMock(return_value=False)
+    hidden.bounding_box = AsyncMock(return_value={"x": 100, "y": 100, "width": 300, "height": 150})
+
+    visible = MagicMock()
+    visible.is_visible = AsyncMock(return_value=True)
+    visible.bounding_box = AsyncMock(return_value={"x": 100, "y": 100, "width": 300, "height": 250})
+
+    page_hidden = MagicMock()
+    page_hidden.locator.return_value.all = AsyncMock(return_value=[hidden])
+    assert await bot._has_visible_captcha(page_hidden) is False
+
+    page_visible = MagicMock()
+    page_visible.locator.return_value.all = AsyncMock(return_value=[hidden, visible])
+    assert await bot._has_visible_captcha(page_visible) is True
 
 
