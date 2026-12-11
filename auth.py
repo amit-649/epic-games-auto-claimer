@@ -2,7 +2,9 @@ import argparse
 import base64
 import json
 import os
+import subprocess
 import sys
+import time
 from dotenv import load_dotenv
 from playwright.sync_api import sync_playwright
 
@@ -71,77 +73,97 @@ def import_cookies_from_clipboard(output_path: str = "epic_session.json") -> int
     return _save_normalized_cookies(raw_data, output_path=output_path)
 
 
-def login_and_save_state():
-    with sync_playwright() as p:
-        chosen_channel, executable_path = bot.resolve_browser_launch(is_ci=False)
-        target_label = executable_path or chosen_channel or "chromium"
+def _resolve_native_browser_executable() -> str | None:
+    """Resolves a local Chrome or Brave binary to launch natively without automation flags."""
+    chosen_channel, executable_path = bot.resolve_browser_launch(is_ci=False)
+    if executable_path and os.path.exists(executable_path):
+        return executable_path
+    if chosen_channel == "chrome":
+        return bot.find_chrome_executable()
+    return bot.find_brave_executable() or bot.find_chrome_executable()
 
-        print(
-            f"Launching Browser ({target_label}, "
-            f"profile={os.path.abspath(USER_DATA_DIR)})..."
-        )
 
-        launch_args = [
-            "--disable-blink-features=AutomationControlled",
-            "--window-position=80,60",
-            "--window-size=1280,860",
+def _export_profile_session_snapshot(profile_dir: str, output_path: str = "epic_session.json") -> bool:
+    """Exports epic_session.json from an already-signed-in persistent profile after browser closes."""
+    exe = _resolve_native_browser_executable()
+    try:
+        with sync_playwright() as p:
+            kwargs = {
+                "user_data_dir": profile_dir,
+                "headless": True,
+                "ignore_default_args": ["--enable-automation"],
+                "args": ["--disable-blink-features=AutomationControlled"],
+            }
+            if exe:
+                kwargs["executable_path"] = exe
+            ctx = p.chromium.launch_persistent_context(**kwargs)
+            try:
+                cookies = ctx.cookies("https://store.epicgames.com")
+                if bot.has_active_epic_session(cookies):
+                    ctx.storage_state(path=output_path)
+                    return True
+                return False
+            finally:
+                ctx.close()
+    except Exception:
+        return False
+
+
+def login_and_save_state(wait_close: bool = True):
+    """Launches a normal browser on the persistent profile so the user can sign in once cleanly."""
+    profile_abs = os.path.abspath(USER_DATA_DIR)
+    native_exe = _resolve_native_browser_executable()
+
+    if native_exe:
+        print(f"Launching Normal Browser ({native_exe}, profile={profile_abs})...")
+        print("\n------------------------------------------------")
+        print("1. Sign in normally in the browser window that just opened.")
+        print("   (Google Login, Epic Email/Pass, 2FA — no automation flags are active.)")
+        print("2. Once you see the Epic Store logged in, wait ~5 seconds.")
+        print("3. Simply CLOSE that browser window when done — your session is saved permanently.")
+        print("------------------------------------------------\n")
+
+        cmd = [
+            native_exe,
+            f"--user-data-dir={profile_abs}",
             "--no-first-run",
+            "https://www.epicgames.com/id/login",
         ]
+        proc = subprocess.Popen(cmd)
+        if wait_close:
+            proc.wait()
+            time.sleep(1)
+            if _export_profile_session_snapshot(profile_abs):
+                print("✅ Permanent browser session active in profile AND saved to 'epic_session.json'.")
+            else:
+                print("✅ Browser closed. Persistent profile data saved in './epic_browser_data'.")
+        return
 
-        launch_kwargs = {
-            "user_data_dir": USER_DATA_DIR,
-            "headless": False,
-            "args": launch_args,
-        }
-        if executable_path:
-            launch_kwargs["executable_path"] = executable_path
-        elif chosen_channel:
-            launch_kwargs["channel"] = chosen_channel
-
-        try:
-            browser = p.chromium.launch_persistent_context(**launch_kwargs)
-        except Exception as e:
-            if not chosen_channel and not executable_path:
-                print(f"❌ Failed to launch Playwright Chromium: {e}")
-                raise
-            print(f"⚠️ Browser target failed ({e}); falling back to Playwright Chromium...")
-            launch_kwargs.pop("channel", None)
-            launch_kwargs.pop("executable_path", None)
-            browser = p.chromium.launch_persistent_context(**launch_kwargs)
-
+    # Fallback if neither Chrome nor Brave binary was found locally
+    with sync_playwright() as p:
+        print(f"Launching Playwright Chromium (profile={profile_abs})...")
+        browser = p.chromium.launch_persistent_context(
+            user_data_dir=profile_abs,
+            headless=False,
+            ignore_default_args=["--enable-automation"],
+            args=[
+                "--disable-blink-features=AutomationControlled",
+                "--window-position=80,60",
+                "--window-size=1280,860",
+                "--no-first-run",
+            ],
+        )
         try:
             page = browser.pages[0] if browser.pages else browser.new_page()
-            page.bring_to_front()
-
-            print("Navigating to Epic Games Login...")
-            page.goto(
-                "https://www.epicgames.com/id/login",
-                wait_until="domcontentloaded",
-                timeout=60000,
-            )
-            page.bring_to_front()
-
-            print("\n------------------------------------------------")
-            print("1. Log in manually in the browser window that just opened.")
-            print("2. If Google Login fails, use 'Sign in with Epic Games' (Email/Pass).")
-            print("3. Once you are redirected to the STORE HOME PAGE, wait 10 seconds.")
-            print("4. Then press ENTER in this terminal to save and exit.")
-            print("------------------------------------------------\n")
-
+            page.goto("https://www.epicgames.com/id/login", wait_until="domcontentloaded", timeout=60000)
             try:
                 input("Press ENTER here after you have successfully logged in...")
             except EOFError:
-                print("❌ Terminal input is non-interactive (EOF). Run `python auth.py` in an interactive terminal.")
                 return
-
-            if "id/login" in page.url:
-                print(f"⚠️ Warning: Current page is still {page.url} (login may not be complete yet).")
-
-            browser.storage_state(path="epic_session.json")
-            print("✅ Session saved to 'epic_session.json' and persistent folder.")
-        except Exception as e:
-            print(f"❌ Error during manual login: {e}")
-            raise
+            cookies = browser.cookies("https://store.epicgames.com")
+            if bot.has_active_epic_session(cookies):
+                browser.storage_state(path="epic_session.json")
+                print("✅ Session saved to 'epic_session.json' and persistent folder.")
         finally:
             try:
                 browser.close()
@@ -169,7 +191,7 @@ if __name__ == "__main__":
         elif args.import_cookies:
             import_cookies_from_file(args.import_cookies)
         else:
-            login_and_save_state()
+            login_and_save_state(wait_close=True)
     except FileNotFoundError as exc:
         print(f"❌ {exc}")
         print("💡 If you exported cookies to your clipboard (e.g. Cookie-Editor -> Export -> JSON), run:")

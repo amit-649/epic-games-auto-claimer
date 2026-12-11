@@ -2,6 +2,7 @@ import asyncio
 import logging
 import os
 import queue
+import subprocess
 import sys
 import threading
 import webbrowser
@@ -77,7 +78,7 @@ class EpicBotGUI(ctk.CTk):
         # =================================================
         self.sidebar = ctk.CTkFrame(self, width=300, corner_radius=0, fg_color=COLOR_SIDEBAR)
         self.sidebar.grid(row=0, column=0, sticky="nsew")
-        self.sidebar.grid_rowconfigure(10, weight=1)  # Spacer to push footer down
+        self.sidebar.grid_rowconfigure(10, weight=0)
 
         # Header
         self.logo_label = ctk.CTkLabel(
@@ -142,17 +143,41 @@ class EpicBotGUI(ctk.CTk):
         if os.getenv("HEADLESS_MODE", bot._default_headless_mode()).lower() == "true":
             self.switch_headless.select()
 
+        # Auto-Login Switch (Off = use manual permanent browser login only; On = auto-type email/pass if signed out)
+        self.switch_autologin = ctk.CTkSwitch(
+            self.sidebar,
+            text="Auto-Login if Signed Out",
+            font=ctk.CTkFont(size=12, weight="bold"),
+            progress_color=COLOR_ACCENT,
+            button_hover_color=COLOR_ACCENT_HOVER,
+            text_color=COLOR_TEXT_WHITE,
+        )
+        self.switch_autologin.grid(row=10, column=0, padx=20, pady=(0, 12), sticky="w")
+        if os.getenv("AUTO_LOGIN", "true").lower() == "true":
+            self.switch_autologin.select()
+
         # --- BUTTONS ---
+        self.btn_browser_login = ctk.CTkButton(
+            self.sidebar,
+            text="SIGN IN IN BROWSER",
+            command=self.open_browser_login,
+            fg_color="#2E7D32",
+            hover_color="#1B5E20",
+            height=38,
+            font=ctk.CTkFont(weight="bold"),
+        )
+        self.btn_browser_login.grid(row=11, column=0, padx=20, pady=(5, 8), sticky="ew")
+
         self.btn_save = ctk.CTkButton(
             self.sidebar,
             text="SAVE SETTINGS",
             command=self.save_settings,
             fg_color="#333333",
             hover_color="#444444",
-            height=40,
+            height=38,
             font=ctk.CTkFont(weight="bold"),
         )
-        self.btn_save.grid(row=11, column=0, padx=20, pady=(10, 10), sticky="ew")
+        self.btn_save.grid(row=12, column=0, padx=20, pady=(0, 8), sticky="ew")
 
         self.btn_start = ctk.CTkButton(
             self.sidebar,
@@ -160,10 +185,10 @@ class EpicBotGUI(ctk.CTk):
             command=self.start_bot_thread,
             fg_color=COLOR_ACCENT,
             hover_color=COLOR_ACCENT_HOVER,
-            height=50,
+            height=48,
             font=ctk.CTkFont(size=15, weight="bold"),
         )
-        self.btn_start.grid(row=12, column=0, padx=20, pady=(0, 20), sticky="ew")
+        self.btn_start.grid(row=13, column=0, padx=20, pady=(0, 15), sticky="ew")
 
         # --- FOOTER ---
         self.footer_label = ctk.CTkLabel(
@@ -172,7 +197,7 @@ class EpicBotGUI(ctk.CTk):
             font=ctk.CTkFont(size=11),
             text_color=COLOR_TEXT_GRAY,
         )
-        self.footer_label.grid(row=13, column=0, padx=20, pady=(0, 20))
+        self.footer_label.grid(row=14, column=0, padx=20, pady=(0, 15))
 
         # =================================================
         # MAIN AREA (Logs & Report)
@@ -318,7 +343,8 @@ class EpicBotGUI(ctk.CTk):
             "EPIC_PASSWORD": self.entry_pass.get(),
             "EPIC_TOTP_SECRET": self.entry_2fa.get().strip(),
             "DISCORD_WEBHOOK_URL": self.entry_webhook.get().strip(),
-            "HEADLESS_MODE": str(self.switch_headless.get() == 1),
+            "HEADLESS_MODE": str(self.switch_headless.get() == 1).lower(),
+            "AUTO_LOGIN": str(self.switch_autologin.get() == 1).lower(),
         }
         try:
             for key, value in settings.items():
@@ -328,6 +354,12 @@ class EpicBotGUI(ctk.CTk):
                 print("✅ Settings Saved to .env")
         except Exception as e:
             print(f"❌ Failed to save settings: {e}")
+
+    def open_browser_login(self):
+        auth_script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "auth.py")
+        print("🦁 Opening clean browser window for one-time manual Epic login...")
+        print("   Sign in normally, wait 5s on the Store page, then close that browser window.")
+        subprocess.Popen([sys.executable, auth_script])
 
     def report_issue(self):
         github_issues_url = "https://github.com/amit-649/epic-games-auto-claimer/issues/new"

@@ -961,3 +961,69 @@ async def test_has_visible_captcha_ignores_hidden_and_flags_visible_challenge():
     assert await bot._has_visible_captcha(page_visible) is True
 
 
+@pytest.mark.asyncio
+async def test_main_job_respects_auto_login_false_and_never_clobbers_session(tmp_path, monkeypatch):
+    import json
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("AUTO_LOGIN", "false")
+    monkeypatch.delenv("EPIC_SESSION_BASE64", raising=False)
+    monkeypatch.delenv("CI", raising=False)
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+    monkeypatch.setenv("BROWSER_DATA_DIR", str(tmp_path / "browser_data"))
+    monkeypatch.setattr(bot, "CREDENTIALS_FILE", str(tmp_path / "missing.json"))
+    monkeypatch.setattr(bot, "CSV_FILE", str(tmp_path / "claimed.csv"))
+
+    # Pre-existing expired epic_session.json must NOT be injected locally nor overwritten on failed run
+    stale_payload = {"cookies": [{"name": "EPIC_SSO", "value": "old", "domain": ".epicgames.com", "expires": 100}]}
+    session_file = tmp_path / "epic_session.json"
+    session_file.write_text(json.dumps(stale_payload), encoding="utf-8")
+
+    page = MagicMock()
+    page.url = "https://store.epicgames.com/en-US/free-games"
+    page.goto = AsyncMock()
+    page.wait_for_load_state = AsyncMock()
+    page.title = AsyncMock(return_value="Free Games Every Week - Epic Games Store")
+    sign_in_loc = MagicMock()
+    sign_in_loc.or_.return_value.first.is_visible = AsyncMock(return_value=True)
+    page.get_by_role.return_value = sign_in_loc
+
+    context = MagicMock()
+    context.cookies = AsyncMock(return_value=[])
+    context.add_cookies = AsyncMock()
+    context.pages = [page]
+    context.storage_state = AsyncMock()
+    context.close = AsyncMock()
+
+    launch_calls = []
+
+    async def fake_launch(**kwargs):
+        launch_calls.append(kwargs)
+        return context
+
+    playwright_obj = MagicMock()
+    playwright_obj.chromium.launch_persistent_context = fake_launch
+
+    class FakePW:
+        async def __aenter__(self):
+            return playwright_obj
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+    auto_login_mock = AsyncMock()
+    monkeypatch.setattr(bot, "async_playwright", lambda: FakePW())
+    monkeypatch.setattr(bot, "_dismiss_interstitials", AsyncMock())
+    monkeypatch.setattr(bot, "attempt_auto_login", auto_login_mock)
+    monkeypatch.setattr(bot, "send_discord_alert", AsyncMock())
+
+    ok = await bot.main_job()
+    assert ok is False
+    auto_login_mock.assert_not_awaited()
+    context.add_cookies.assert_not_awaited()
+    context.storage_state.assert_not_awaited()
+    assert "--enable-automation" in launch_calls[0]["ignore_default_args"]
+    if not sys.platform.startswith("linux"):
+        assert "--no-sandbox" not in launch_calls[0]["args"]
+
+

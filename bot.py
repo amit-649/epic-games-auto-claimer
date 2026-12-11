@@ -84,6 +84,30 @@ def find_brave_executable() -> str | None:
     return None
 
 
+def find_chrome_executable() -> str | None:
+    """Finds Google Chrome executable across standard Windows/macOS/Linux locations."""
+    candidates = []
+    if os.name == "nt":
+        for env_key in ("ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"):
+            base = os.environ.get(env_key)
+            if base:
+                candidates.append(
+                    os.path.join(base, "Google", "Chrome", "Application", "chrome.exe")
+                )
+    elif sys.platform == "darwin":
+        candidates.append("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
+    else:
+        for name in ("google-chrome", "google-chrome-stable", "chromium"):
+            found = shutil.which(name)
+            if found:
+                candidates.append(found)
+
+    for path in candidates:
+        if path and os.path.exists(path):
+            return path
+    return None
+
+
 def resolve_browser_launch(is_ci: bool | None = None) -> tuple[str | None, str | None]:
     """Resolves (channel, executable_path) from env vars, defaulting locally to Brave if installed."""
     custom_exec = (os.getenv("BROWSER_EXECUTABLE_PATH") or "").strip()
@@ -247,6 +271,7 @@ SHEET_NAME = os.getenv("GOOGLE_SHEET_NAME", "EpicGamesLog")
 CSV_FILE = "claimed_games_lite.csv"  # Local fallback file
 MAX_CONCURRENT_GAMES = _parse_positive_int(os.getenv("MAX_CONCURRENT_GAMES"), 2)
 HEADLESS_MODE = os.getenv("HEADLESS_MODE", _default_headless_mode()).lower() == "true"
+AUTO_LOGIN = os.getenv("AUTO_LOGIN", "true").lower() == "true"
 DISCORD_WEBHOOK_URL = os.getenv("DISCORD_WEBHOOK_URL")
 
 # --- GLOBAL VARIABLES ---
@@ -302,7 +327,7 @@ DAY_MAP = {
 
 def reload_config():
     """Refreshes configuration variables from .env and environment."""
-    global EPIC_EMAIL, EPIC_PASSWORD, EPIC_TOTP_SECRET, HEADLESS_MODE
+    global EPIC_EMAIL, EPIC_PASSWORD, EPIC_TOTP_SECRET, HEADLESS_MODE, AUTO_LOGIN
     global DISCORD_WEBHOOK_URL, USER_DATA_DIR, CREDENTIALS_FILE, SHEET_NAME
     global MAX_CONCURRENT_GAMES
 
@@ -311,6 +336,7 @@ def reload_config():
     EPIC_PASSWORD = os.getenv("EPIC_PASSWORD") or ""
     EPIC_TOTP_SECRET = re.sub(r"\s+", "", os.getenv("EPIC_TOTP_SECRET") or "")
     HEADLESS_MODE = os.getenv("HEADLESS_MODE", _default_headless_mode()).lower() == "true"
+    AUTO_LOGIN = os.getenv("AUTO_LOGIN", "true").lower() == "true"
     webhook = (os.getenv("DISCORD_WEBHOOK_URL") or "").strip()
     DISCORD_WEBHOOK_URL = webhook if _is_valid_webhook(webhook) else None
 
@@ -1373,26 +1399,28 @@ async def main_job() -> bool:
         try:
             logger.info(f"🌍 Launching Browser (Headless: {HEADLESS_MODE})...")
 
-            launch_args = [
-                "--disable-blink-features=AutomationControlled",
-                "--no-sandbox",
-                "--disable-setuid-sandbox",
-                "--disable-infobars",
-                "--window-position=0,0",
-                "--ignore-certificate-errors",
-                "--ignore-certificate-errors-spki-list",
-                "--disable-dev-shm-usage",
-            ]
-
             is_ci = (
                 os.getenv("CI", "false").lower() == "true"
                 or os.getenv("GITHUB_ACTIONS", "false").lower() == "true"
             )
+            launch_args = [
+                "--disable-blink-features=AutomationControlled",
+                "--disable-infobars",
+                "--window-position=0,0",
+            ]
+            if is_ci or sys.platform.startswith("linux"):
+                launch_args.extend([
+                    "--no-sandbox",
+                    "--disable-setuid-sandbox",
+                    "--disable-dev-shm-usage",
+                ])
+
             chosen_channel, executable_path = resolve_browser_launch(is_ci=is_ci)
 
             context_kwargs = {
                 "user_data_dir": USER_DATA_DIR,
                 "headless": HEADLESS_MODE,
+                "ignore_default_args": ["--enable-automation"],
                 "args": launch_args,
                 "viewport": {"width": 1920, "height": 1080},
             }
@@ -1418,7 +1446,8 @@ async def main_job() -> bool:
                 context_kwargs.pop("executable_path", None)
                 context = await p.chromium.launch_persistent_context(**context_kwargs)
 
-            # Seed from epic_session.json only if persistent browser has no active session (or CI secret is set)
+            # Seed from epic_session.json only if persistent browser has no active session (or CI secret is set),
+            # and never overwrite a persistent profile with expired/unauthenticated epic_session.json cookies.
             existing_cookies = await context.cookies("https://store.epicgames.com")
             force_seed = bool(os.getenv("EPIC_SESSION_BASE64"))
             if os.path.exists("epic_session.json") and (
@@ -1426,7 +1455,7 @@ async def main_job() -> bool:
             ):
                 try:
                     cookies = load_session_cookies("epic_session.json")
-                    if cookies:
+                    if cookies and (force_seed or has_active_epic_session(cookies)):
                         try:
                             await context.add_cookies(cookies)
                             logger.info(
@@ -1494,6 +1523,17 @@ async def main_job() -> bool:
                     pass
 
             if login_needed:
+                if not AUTO_LOGIN:
+                    logger.critical(
+                        "⚠️ Not signed in and AUTO_LOGIN=false. Run `python auth.py` (or click 'SIGN IN IN BROWSER' in GUI) once to create a permanent session."
+                    )
+                    await send_discord_alert(
+                        context,
+                        "⚠️ Epic Bot Sign-In Needed",
+                        "Persistent browser session is signed out and `AUTO_LOGIN=false`.\n"
+                        "Run `python auth.py` locally once to sign in normally.",
+                    )
+                    return False
                 logger.warning("⚠️ Session Expired! Triggering Auto-Login...")
                 success = await attempt_auto_login(page, context=context)
                 if not success:
@@ -1600,8 +1640,10 @@ async def main_job() -> bool:
         finally:
             if context is not None:
                 try:
-                    await context.storage_state(path="epic_session.json")
-                    logger.info("💾 Persisted updated session state to epic_session.json")
+                    end_cookies = await context.cookies("https://store.epicgames.com")
+                    if run_ok or has_active_epic_session(end_cookies):
+                        await context.storage_state(path="epic_session.json")
+                        logger.info("💾 Persisted updated session state to epic_session.json")
                 except Exception:
                     pass
                 try:
