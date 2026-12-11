@@ -1266,3 +1266,53 @@ async def test_headed_local_checkout_waits_for_human_captcha_completion(monkeypa
     assert logged == [("Human Verified Game", page.url, "Claimed")]
 
 
+@pytest.mark.asyncio
+async def test_redesigned_add_to_library_checkout_and_inr_free_check(monkeypatch):
+    from playwright.async_api import async_playwright
+
+    # Redesigned free modal text with INR ₹0.00 + 'over 18' disclaimer must pass
+    assert bot.is_free_checkout_text(
+        "Skull and Bones Deluxe Edition\n₹0.00\n"
+        "This is free. Add it to your library to get started.\n"
+        "Add to library\nBy selecting 'Add to library', you certify that you are over 18."
+    )
+    # Non-free standalone modal without 'Total' label must abort
+    assert not bot.is_free_checkout_text("Paid Game\n₹1,649.00\nContinue")
+
+    async with async_playwright() as p:
+        browser = await p.chromium.launch(headless=True)
+        try:
+            page = await browser.new_page()
+            await page.set_content(
+                """
+                <html><body>
+                  <iframe id="checkout-frame" srcdoc="
+                    <html><body>
+                      <div>Skull and Bones Deluxe Edition</div>
+                      <div>₹0.00</div>
+                      <div>This is free. Add it to your library to get started.</div>
+                      <button id='confirm-btn'>Add to library</button>
+                      <div id='confirm-msg' style='display:none'>Added to your library</div>
+                      <script>
+                        document.getElementById('confirm-btn').addEventListener('click', () => {
+                          document.getElementById('confirm-btn').style.display = 'none';
+                          document.getElementById('confirm-msg').style.display = 'block';
+                        });
+                      </script>
+                    </body></html>
+                  "></iframe>
+                </body></html>
+                """
+            )
+            frame = await bot._find_purchase_frame(page)
+            assert frame is not None
+            btn = frame.locator(
+                "button",
+                has_text=bot.re.compile(r"^\s*(place\s+order|add\s+to\s+library)\s*$", bot.re.I),
+            ).first
+            await btn.click()
+            assert await bot._wait_for_order_confirmation(page, frame, btn, "Skull and Bones") is True
+        finally:
+            await browser.close()
+
+

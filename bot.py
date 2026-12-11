@@ -729,6 +729,7 @@ def is_free_checkout_text(frame_text: str) -> bool:
     )
 
     lines = [line.strip() for line in frame_text.splitlines() if line.strip()]
+    matched_total_line = False
     for idx, line in enumerate(lines):
         if label_only_re.match(line):
             value_text = lines[idx + 1] if idx + 1 < len(lines) else ""
@@ -738,9 +739,21 @@ def is_free_checkout_text(frame_text: str) -> bool:
                 continue
             value_text = m.group(1)
 
+        matched_total_line = True
         if zero_amount_re.search(value_text):
             continue
         if nonzero_amount_re.search(value_text):
+            return False
+
+    # Support redesigned checkout modal without 'Total' label (e.g. '₹0.00\nThis is free.')
+    if not matched_total_line:
+        currency_or_decimal_nonzero = re.compile(
+            r"(?:[$€£¥₹]\s*(?:0[.,](?:0[1-9]|[1-9]\d)|[1-9]\d*(?:[.,]\d{1,3})*))|(?:\b(?:0[.,](?:0[1-9]|[1-9]\d)|[1-9]\d*[.,]\d{2})\s*(?:USD|EUR|GBP|INR|CAD|AUD)\b)",
+            re.IGNORECASE,
+        )
+        saw_free_marker = any(zero_amount_re.search(line) for line in lines)
+        saw_nonzero = any(currency_or_decimal_nonzero.search(line) for line in lines)
+        if saw_nonzero and not saw_free_marker:
             return False
 
     return True
@@ -783,11 +796,12 @@ async def _find_purchase_frame(page):
         if "purchase" in url and "epicgames.com" in url:
             return frame
 
+    confirm_btn_re = re.compile(r"place\s+order|add\s+to\s+library", re.IGNORECASE)
     for frame in page.frames:
         if frame == page.main_frame:
             continue
         try:
-            btn = frame.locator("button:has-text('Place Order')").first
+            btn = frame.locator("button").filter(has_text=confirm_btn_re).first
             if await btn.is_visible():
                 return frame
         except Exception:
@@ -1211,7 +1225,8 @@ async def _find_purchase_cta_button(page, timeout_ms: int = 20000):
 async def _wait_for_order_confirmation(page, purchase_frame, place_order_btn, game_title: str):
     """Waits for purchase confirmation across parent page, purchase iframe, or CTA state."""
     confirm_pattern = re.compile(
-        r"Thanks for your order|Thank you for buying|An email receipt has been sent|Order confirmed",
+        r"Thanks for your order|Thank you for buying|An email receipt has been sent|"
+        r"Order confirmed|Added to (?:your )?library|You now own|View in library",
         re.IGNORECASE,
     )
     page_confirm = page.locator("text=Thanks for your order").or_(
@@ -1224,8 +1239,15 @@ async def _wait_for_order_confirmation(page, purchase_frame, place_order_btn, ga
     except Exception:
         pass
 
-    # Check inside purchase iframe or retry click if button remained visible & enabled
+    # Check inside purchase iframe, parent page confirmation/toast, or retry click if button remained enabled
     for attempt in range(4):
+        try:
+            parent_confirm = page.get_by_text(confirm_pattern).first
+            if await parent_confirm.is_visible():
+                return True
+        except Exception:
+            pass
+
         if purchase_frame is not None:
             try:
                 frame_confirm = purchase_frame.get_by_text(confirm_pattern).first
@@ -1423,8 +1445,12 @@ async def process_single_game(
 
                         if purchase_frame:
                             try:
+                                confirm_btn_re = re.compile(
+                                    r"^\s*(place\s+order|add\s+to\s+library)\s*$",
+                                    re.IGNORECASE,
+                                )
                                 place_order_btn = purchase_frame.locator(
-                                    "button", has_text="Place Order"
+                                    "button", has_text=confirm_btn_re
                                 ).first
                                 await place_order_btn.wait_for(state="visible", timeout=30000)
                                 await _wait_for_enabled_button(place_order_btn, timeout_seconds=15)
