@@ -65,6 +65,7 @@ jobs:
           EPIC_SESSION_BASE64: ${{ secrets.EPIC_SESSION_BASE64 }}
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
           GOOGLE_SHEET_NAME: ${{ secrets.GOOGLE_SHEET_NAME }}
+          GOOGLE_SHEET_URL: ${{ secrets.GOOGLE_SHEET_URL }}
           GOOGLE_CREDENTIALS_BASE64: ${{ secrets.GOOGLE_CREDENTIALS_BASE64 }}
           HEADLESS_MODE: ${{ github.event.inputs.headless || 'false' }}
           MAX_CONCURRENT_GAMES: '2'
