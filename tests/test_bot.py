@@ -811,11 +811,14 @@ async def test_main_job_alerts_and_returns_false_on_post_discovery_challenge(tmp
     page = MagicMock()
     page.url = "https://store.epicgames.com/en-US/free-games"
     page.goto = AsyncMock()
+    page.wait_for_load_state = AsyncMock()
     # Initial title before Turnstile swaps it, then post-discovery Cloudflare title
     page.title = AsyncMock(side_effect=["Epic Games Store", "Just a moment..."])
     page.screenshot = AsyncMock()
     page.locator.return_value.first.is_visible = AsyncMock(return_value=False)
-    page.get_by_role.return_value.is_visible = AsyncMock(return_value=False)
+    sign_in_loc = MagicMock()
+    sign_in_loc.or_.return_value.first.is_visible = AsyncMock(return_value=False)
+    page.get_by_role.return_value = sign_in_loc
 
     context = MagicMock()
     context.cookies = AsyncMock(return_value=[])
@@ -850,5 +853,75 @@ async def test_main_job_alerts_and_returns_false_on_post_discovery_challenge(tmp
     assert len(alerts) == 1
     assert "Anti-Bot Gate" in alerts[0][0]
     page.screenshot.assert_awaited_with(path="debug_challenge_blocked.png")
+
+
+@pytest.mark.asyncio
+async def test_attempt_auto_login_navigates_to_login_page_when_click_does_not_leave_store(monkeypatch):
+    monkeypatch.setattr(bot, "EPIC_EMAIL", "user@example.com")
+    monkeypatch.setattr(bot, "EPIC_PASSWORD", "secret")
+    monkeypatch.setattr(bot, "EPIC_TOTP_SECRET", "")
+    monkeypatch.setattr(bot.asyncio, "sleep", AsyncMock())
+
+    page = MagicMock()
+    page.url = "https://store.epicgames.com/free-games?lang=en-US"
+    page.wait_for_load_state = AsyncMock()
+    page.wait_for_function = AsyncMock()
+    page.title = AsyncMock(return_value="Sign in to Your Epic Games account")
+
+    async def goto(url, **kw):
+        page.url = url
+
+    page.goto = AsyncMock(side_effect=goto)
+
+    sign_in = MagicMock()
+    sign_in.is_visible = AsyncMock(return_value=True)
+    sign_in.click = AsyncMock()  # Click does not navigate off store page
+    page.get_by_role.return_value.or_.return_value.first = sign_in
+
+    login_choice = MagicMock()
+    login_choice.is_visible = AsyncMock(return_value=False)
+    login_choice.or_.return_value.wait_for = AsyncMock()
+
+    email_input = MagicMock()
+    email_input.wait_for = AsyncMock()
+    email_input.fill = AsyncMock()
+    email_input.press = AsyncMock()
+
+    pass_input = MagicMock()
+    pass_input.wait_for = AsyncMock()
+    pass_input.fill = AsyncMock()
+
+    async def pass_enter(key):
+        page.url = "https://store.epicgames.com/en-US/free-games"
+
+    pass_input.press = AsyncMock(side_effect=pass_enter)
+
+    empty_loc = MagicMock()
+    empty_loc.count = AsyncMock(return_value=0)
+    empty_loc.is_visible = AsyncMock(return_value=False)
+
+    def locator(sel):
+        if sel == "#login-with-epic":
+            m = MagicMock()
+            m.first = login_choice
+            return m
+        if sel.startswith("input[name='email']"):
+            m = MagicMock()
+            m.first = email_input
+            return m
+        if sel.startswith("input[name='password']"):
+            m = MagicMock()
+            m.first = pass_input
+            return m
+        return empty_loc
+
+    page.locator = locator
+
+    ok = await bot.attempt_auto_login(page)
+    assert ok is True
+    assert page.goto.await_count == 1
+    assert "/id/login" in page.goto.call_args.args[0]
+    email_input.fill.assert_awaited_once_with("user@example.com")
+    pass_input.fill.assert_awaited_once_with("secret")
 
 

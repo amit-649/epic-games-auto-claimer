@@ -780,26 +780,71 @@ async def attempt_auto_login(page, context=None):
         return False
 
     try:
-        if "/id/login" not in page.url:
+        if "/id/login" not in (page.url or ""):
             try:
-                sign_in_link = page.get_by_role("link", name="Sign In")
+                sign_in_link = (
+                    page.get_by_role("link", name=re.compile(r"sign\s*in", re.I))
+                    .or_(page.get_by_role("button", name=re.compile(r"sign\s*in", re.I)))
+                    .first
+                )
                 if await sign_in_link.is_visible():
                     await sign_in_link.click()
-                    await page.wait_for_load_state("networkidle")
+                    await page.wait_for_load_state("domcontentloaded")
+                    await asyncio.sleep(2)
             except Exception:
                 pass
 
+        if "/id/login" not in (page.url or ""):
+            logger.info("Navigating to Epic Games login page...")
+            await page.goto(
+                "https://www.epicgames.com/id/login?lang=en-US&redirectUrl=https%3A%2F%2Fstore.epicgames.com%2Fen-US%2Ffree-games",
+                wait_until="domcontentloaded",
+            )
+            await asyncio.sleep(2)
+
+        login_title = await page.title()
+        if is_bot_challenge_page(login_title, page.url):
+            logger.critical(
+                f"⛔ Blocked by anti-bot verification ('{login_title}') on login page."
+            )
+            try:
+                await page.screenshot(path="login_failed_challenge.png")
+            except Exception:
+                pass
+            if context is not None:
+                await send_discord_alert(
+                    context,
+                    "⛔ Epic Bot Login Blocked by Anti-Bot Gate",
+                    f"Login page returned `{login_title}`. Complete verification in Brave or refresh `epic_session.json`.",
+                )
+            return False
+
+        # If SSO cookie silently completed login and bounced back to Store, verify and return
+        if "store.epicgames.com" in (page.url or "") and "/id/login" not in (page.url or ""):
+            try:
+                sign_in_after = page.get_by_role("link", name=re.compile(r"sign\s*in", re.I)).first
+                if not await sign_in_after.is_visible():
+                    logger.info("✅ SSO silently restored Epic session on redirect.")
+                    return True
+            except Exception:
+                pass
+
+        epic_login_choice = page.locator("#login-with-epic").first
+        email_input = page.locator("input[name='email'], input[type='email']").first
         try:
-            epic_login_choice = page.locator("#login-with-epic")
-            if await epic_login_choice.is_visible(timeout=5000):
+            await epic_login_choice.or_(email_input).wait_for(state="visible", timeout=15000)
+        except Exception:
+            pass
+
+        try:
+            if await epic_login_choice.is_visible():
                 logger.info("Clicking 'Sign in with Epic Games'...")
                 await epic_login_choice.click()
         except Exception:
             pass
 
         logger.info("Typing email...")
-        email_input = page.locator("input[name='email'], input[type='email']").first
-        await email_input.wait_for(state="visible", timeout=10000)
+        await email_input.wait_for(state="visible", timeout=15000)
         await email_input.fill(EPIC_EMAIL)
         await email_input.press("Enter")
         await asyncio.sleep(2)
@@ -1340,13 +1385,21 @@ async def main_job() -> bool:
                 return False
 
             await _dismiss_interstitials(page)
+            try:
+                await page.wait_for_load_state("networkidle", timeout=5000)
+            except Exception:
+                pass
 
             login_needed = False
             if "/id/login" in page.url:
                 login_needed = True
             else:
                 try:
-                    sign_in_link = page.get_by_role("link", name="Sign In")
+                    sign_in_link = (
+                        page.get_by_role("link", name=re.compile(r"sign\s*in", re.I))
+                        .or_(page.get_by_role("button", name=re.compile(r"sign\s*in", re.I)))
+                        .first
+                    )
                     if await sign_in_link.is_visible():
                         login_needed = True
                 except Exception:
